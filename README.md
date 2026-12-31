@@ -134,7 +134,7 @@ curl "http://localhost:3000/api/logs?lines=50"
 
 ## 🛡️ Proxy Configuration & Random Rotation
 
-The scraper automatically selects a random proxy from your proxy list for each execution run to prevent IP rate-limiting and Cloudflare blocks.
+Proxy use is disabled by default. Set `USE_PROXY=true` in `.env`, or pass `"use_proxy": true` to `/api/run`, to load and use configured proxies. A request-level `"use_proxy": false` disables proxies even when proxy files or environment variables are configured.
 
 ### 1. Supported Proxy Formats
 You can provide proxies in any of the following formats:
@@ -158,6 +158,8 @@ username2:password2.218.218.253:5432
 In your `.env` file:
 ```ini
 PROXIES=username:password.218.218.252:5432,username2:password2.218.218.253:5432
+# Enable loading the configured proxies:
+USE_PROXY=true
 # Or specify a custom file path:
 # PROXY_FILE=proxies.txt
 ```
@@ -169,6 +171,7 @@ curl -X POST http://localhost:3000/api/run \
      -H "Content-Type: application/json" \
      -d '{
        "user_id": 274394243,
+       "use_proxy": true,
        "proxy": "username:password.218.218.252:5432",
        "background": true
      }'

@@ -790,16 +790,14 @@ def fetch_user_comments(
     user_agent: Optional[str] = None
 ) -> Tuple[List[Dict[str, Any]], bool]:
     """
-    Fetches comments for a user across pages with automatic retries,
-    proxy rotation, and browser impersonation cycling on 403/502/503/504/timeout errors.
+    Fetches comments for a user across pages. Transient server/network failures
+    may be retried; HTTP 403 is treated as an access denial and is not bypassed.
     Returns: (list_of_comments, is_successful)
     """
     all_comments = []
     seen_comment_ids = set()
     success = True
     current_session = session
-
-    fallback_impersonations = ["chrome120", "chrome124", "safari17_0", "edge101"]
 
     for page in range(1, max_pages + 1):
         if page == 1:
@@ -819,23 +817,12 @@ def fetch_user_comments(
                     logger.warning(f"User {user_id} page {page} returned 404 Not Found.")
                     return all_comments, True
                 elif response.status_code == 403:
-                    logger.warning(f"User {user_id} page {page} returned HTTP 403 Forbidden (Cloudflare block, attempt {attempt}/{max_attempts}).")
-                    if attempt < max_attempts:
-                        alt_proxy = random.choice(available_proxies) if available_proxies else None
-                        alt_imp = fallback_impersonations[attempt % len(fallback_impersonations)]
-                        logger.info(f"Retrying with impersonation='{alt_imp}' and proxy={mask_proxy_url(alt_proxy)}...")
-                        current_session = create_scraper_session(
-                            proxy=alt_proxy,
-                            impersonate=alt_imp,
-                            cf_clearance=cf_clearance,
-                            user_agent=user_agent
-                        )
-                        time.sleep(random.uniform(REQUEST_DELAY_MIN, REQUEST_DELAY_MAX))
-                        continue
-                    else:
-                        logger.error(f"User {user_id} page {page} returned HTTP 403 Forbidden after {max_attempts} attempts.")
-                        success = False
-                        break
+                    logger.error(
+                        f"User {user_id} page {page} returned HTTP 403 Forbidden. "
+                        "The upstream service denied access; stopping this user without rotating identities."
+                    )
+                    success = False
+                    break
                 elif response.status_code in (429, 500, 502, 503, 504):
                     logger.warning(f"User {user_id} page {page} returned HTTP {response.status_code} (attempt {attempt}/{max_attempts}).")
                     if attempt < max_attempts:
@@ -942,6 +929,7 @@ def process_user(
 
         if not success:
             logger.warning(f"Request failed for User {user_id}.")
+            result["error"] = f"Could not fetch comments for user {user_id}; see preceding HTTP/network error."
             return result
 
         if dry_run:
@@ -974,6 +962,7 @@ def run_scraper(
     dry_run: bool = False,
     proxy: Optional[Union[str, List[str]]] = None,
     proxy_file: Optional[str] = None,
+    use_proxy: Optional[bool] = None,
     cf_clearance: Optional[str] = None,
     user_agent: Optional[str] = None,
     progress_callback: Optional[Any] = None
@@ -989,15 +978,26 @@ def run_scraper(
     """
     max_pages = pages if (pages is not None and pages > 0) else MAX_PAGES_PER_USER
 
-    # Load proxies and resolve Cloudflare clearance cookies
-    available_proxies = load_proxy_list(proxy=proxy, proxy_file=proxy_file)
+    # Proxy use is opt-in. A request-level value wins; otherwise USE_PROXY
+    # controls it. Explicit proxy arguments enable use when the env is unset.
+    if use_proxy is None:
+        env_use_proxy = os.getenv("USE_PROXY", os.getenv("use_proxy"))
+        if env_use_proxy is not None:
+            use_proxy = env_use_proxy.strip().lower() in {"1", "true", "yes", "on"}
+        else:
+            use_proxy = bool(proxy or proxy_file)
+
+    # Load proxy sources only when proxy use is enabled.
+    available_proxies = load_proxy_list(proxy=proxy, proxy_file=proxy_file) if use_proxy else []
     active_cf_clearance = cf_clearance or CF_CLEARANCE
     active_user_agent = user_agent or CF_USER_AGENT
 
-    if available_proxies:
-        logger.info(f"Loaded {len(available_proxies)} proxy/proxies. Proxies will be rotated per user and retry.")
+    if not use_proxy:
+        logger.info("Proxy use disabled (use_proxy=false). Running with a direct connection.")
+    elif available_proxies:
+        logger.info(f"Proxy use enabled. Loaded {len(available_proxies)} proxy/proxies.")
     else:
-        logger.info("No proxy configured or provided. Running with direct connection.")
+        logger.info("Proxy use enabled, but no proxies were found. Running with a direct connection.")
 
     if active_cf_clearance:
         logger.info("Cloudflare cf_clearance cookie is configured and will be injected.")
@@ -1111,22 +1111,28 @@ def run_scraper(
                     user_agent=active_user_agent
                 )
 
-                res = process_user(
-                    db=db,
-                    session=u_session,
-                    user_id=u_id,
-                    max_pages=max_pages,
-                    user_name=u_name,
-                    dry_run=dry_run,
-                    available_proxies=available_proxies,
-                    cf_clearance=active_cf_clearance,
-                    user_agent=active_user_agent
-                )
+                try:
+                    res = process_user(
+                        db=db,
+                        session=u_session,
+                        user_id=u_id,
+                        max_pages=max_pages,
+                        user_name=u_name,
+                        dry_run=dry_run,
+                        available_proxies=available_proxies,
+                        cf_clearance=active_cf_clearance,
+                        user_agent=active_user_agent
+                    )
+                finally:
+                    if hasattr(u_session, 'close'):
+                        u_session.close()
                 summary["users_processed"] += 1
                 summary["comments_found"] += res.get("found", 0)
                 summary["comments_saved"] += res.get("saved", 0)
                 if res.get("error"):
                     summary["errors"].append({"user_id": u_id, "error": res["error"]})
+                elif not res.get("success", False):
+                    summary["errors"].append({"user_id": u_id, "error": "Comment fetch failed; see logs."})
 
                 if i < len(target_users):
                     delay = random.uniform(REQUEST_DELAY_MIN, REQUEST_DELAY_MAX)
@@ -1163,29 +1169,42 @@ def run_scraper(
                     user_agent=active_user_agent
                 )
 
-                res = process_user(
-                    db=db,
-                    session=u_session,
-                    user_id=u_id,
-                    max_pages=max_pages,
-                    user_name=u_name,
-                    dry_run=dry_run,
-                    available_proxies=available_proxies,
-                    cf_clearance=active_cf_clearance,
-                    user_agent=active_user_agent
-                )
+                try:
+                    res = process_user(
+                        db=db,
+                        session=u_session,
+                        user_id=u_id,
+                        max_pages=max_pages,
+                        user_name=u_name,
+                        dry_run=dry_run,
+                        available_proxies=available_proxies,
+                        cf_clearance=active_cf_clearance,
+                        user_agent=active_user_agent
+                    )
+                finally:
+                    if hasattr(u_session, 'close'):
+                        u_session.close()
                 summary["users_processed"] += 1
                 summary["comments_found"] += res.get("found", 0)
                 summary["comments_saved"] += res.get("saved", 0)
                 if res.get("error"):
                     summary["errors"].append({"user_id": u_id, "error": res["error"]})
+                elif not res.get("success", False):
+                    summary["errors"].append({"user_id": u_id, "error": "Comment fetch failed; see logs."})
 
                 if i < len(users_from_db):
                     delay = random.uniform(REQUEST_DELAY_MIN, REQUEST_DELAY_MAX)
                     time.sleep(delay)
 
-        summary["status"] = "completed"
-        logger.info("Scraping completed successfully.")
+        if summary["errors"]:
+            summary["status"] = "completed_with_errors" if summary["comments_saved"] else "failed"
+            logger.warning(
+                "Scraping finished with %s error(s); saved %s comment URL(s).",
+                len(summary["errors"]), summary["comments_saved"]
+            )
+        else:
+            summary["status"] = "completed"
+            logger.info("Scraping completed successfully.")
 
     except Exception as e:
         logger.exception(f"Fatal scraper error: {e}")
@@ -1196,8 +1215,6 @@ def run_scraper(
         summary["end_time"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(end_time))
         summary["duration_seconds"] = round(end_time - start_time, 2)
         db.close()
-        if hasattr(session, 'close'):
-            session.close()
 
     return summary
 

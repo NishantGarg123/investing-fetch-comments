@@ -66,6 +66,7 @@ class RunRequest(BaseModel):
     pages: Optional[int] = Field(None, ge=1, le=100, description=f"Number of pages to scrape per user (default: {MAX_PAGES_PER_USER})")
     limit: Optional[int] = Field(None, ge=1, description="Maximum number of users to fetch from DB")
     dry_run: bool = Field(False, description="Run in dry-run mode without writing to database")
+    use_proxy: Optional[bool] = Field(None, description="Enable proxies. Defaults to USE_PROXY from the environment (false when unset); an explicit proxy/proxy_file also enables proxies unless this is false.")
     proxy: Optional[Union[str, List[str]]] = Field(None, description="Proxy or list of proxies (e.g. username:password.218.218.252:5432)")
     proxies: Optional[Union[List[str], str]] = Field(None, description="Alias for proxy")
     proxy_file: Optional[str] = Field(None, description="Path to file containing list of proxies")
@@ -106,7 +107,8 @@ def _execute_scraper_job(
     proxy: Optional[Union[str, List[str]]] = None,
     proxy_file: Optional[str] = None,
     cf_clearance: Optional[str] = None,
-    user_agent: Optional[str] = None
+    user_agent: Optional[str] = None,
+    use_proxy: Optional[bool] = None
 ):
     def progress_update(current_idx: int, total: int, u_id: int, u_name: str):
         with _state_lock:
@@ -131,6 +133,7 @@ def _execute_scraper_job(
             proxy_file=proxy_file,
             cf_clearance=cf_clearance,
             user_agent=user_agent,
+            use_proxy=use_proxy,
             progress_callback=progress_update
         )
     except Exception as e:
@@ -255,6 +258,7 @@ def trigger_scraper_post(request: Optional[RunRequest] = Body(None)):
     raw_proxy_file = req_dict.get('proxy_file') or req_dict.get('proxyFile') or req_dict.get('proxies_file')
     raw_cf_clearance = req_dict.get('cf_clearance') or req_dict.get('cfClearance')
     raw_user_agent = req_dict.get('user_agent') or req_dict.get('userAgent')
+    raw_use_proxy = req_dict.get('use_proxy')
 
     return _start_scraper_job(
         user_id=user_id_val,
@@ -267,6 +271,7 @@ def trigger_scraper_post(request: Optional[RunRequest] = Body(None)):
         proxy_file=raw_proxy_file,
         cf_clearance=raw_cf_clearance,
         user_agent=raw_user_agent,
+        use_proxy=raw_use_proxy,
         background=request.background
     )
 
@@ -287,6 +292,7 @@ def trigger_scraper_get(
     proxy_file: Optional[str] = Query(None, description="Path to file containing list of proxies"),
     cf_clearance: Optional[str] = Query(None, description="Cloudflare cf_clearance cookie value"),
     user_agent: Optional[str] = Query(None, description="User-Agent matching the cf_clearance cookie"),
+    use_proxy: Optional[bool] = Query(None, description="Enable proxies; defaults to USE_PROXY environment setting"),
     background: bool = Query(True, description="Run in background")
 ):
     raw_user_id = user_id if user_id is not None else (id if id is not None else userId)
@@ -321,6 +327,7 @@ def trigger_scraper_get(
         proxy_file=proxy_file,
         cf_clearance=cf_clearance,
         user_agent=user_agent,
+        use_proxy=use_proxy,
         background=background
     )
 
@@ -336,6 +343,7 @@ def _start_scraper_job(
     proxy_file: Optional[str] = None,
     cf_clearance: Optional[str] = None,
     user_agent: Optional[str] = None,
+    use_proxy: Optional[bool] = None,
     background: bool = True
 ):
     with _state_lock:
@@ -362,6 +370,7 @@ def _start_scraper_job(
                 "dry_run": dry_run,
                 "proxy": proxy,
                 "proxy_file": proxy_file,
+                "use_proxy": use_proxy,
                 "cf_clearance_provided": bool(cf_clearance)
             },
             "progress": {
@@ -376,7 +385,7 @@ def _start_scraper_job(
     if background:
         worker_thread = threading.Thread(
             target=_execute_scraper_job,
-            args=(job_id, user_id, user_name, users, pages, limit, dry_run, proxy, proxy_file, cf_clearance, user_agent),
+            args=(job_id, user_id, user_name, users, pages, limit, dry_run, proxy, proxy_file, cf_clearance, user_agent, use_proxy),
             daemon=True
         )
         worker_thread.start()
@@ -397,13 +406,14 @@ def _start_scraper_job(
                     "dry_run": dry_run,
                     "proxy": proxy,
                     "proxy_file": proxy_file,
+                    "use_proxy": use_proxy,
                     "cf_clearance_provided": bool(cf_clearance)
                 }
             }
         )
     else:
         # Synchronous execution
-        _execute_scraper_job(job_id, user_id, user_name, users, pages, limit, dry_run, proxy, proxy_file, cf_clearance, user_agent)
+        _execute_scraper_job(job_id, user_id, user_name, users, pages, limit, dry_run, proxy, proxy_file, cf_clearance, user_agent, use_proxy)
         return _job_state["last_job"]
 
 
